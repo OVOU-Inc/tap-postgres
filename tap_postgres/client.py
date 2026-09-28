@@ -11,10 +11,12 @@ import json
 import re
 import select
 import sys
+import time
 import typing as t
 from types import MappingProxyType
 
 import psycopg2
+import psycopg2.errors
 import sqlalchemy as sa
 import sqlalchemy.types
 from psycopg2 import extras
@@ -29,6 +31,7 @@ else:
     from typing_extensions import override
 
 if t.TYPE_CHECKING:
+    import logging
     from collections.abc import Iterable, Mapping
 
     from singer_sdk import Tap
@@ -223,6 +226,44 @@ class PostgresStream(SQLStream):
         return query
 
 
+START_REPLICATION_ATTEMPTS = 10
+START_REPLICATION_RETRY_SECONDS = 0.5
+
+
+def start_replication_with_retry(
+    cursor: extras.ReplicationCursor,
+    logger: logging.Logger,
+    *,
+    attempts: int = START_REPLICATION_ATTEMPTS,
+    retry_seconds: float = START_REPLICATION_RETRY_SECONDS,
+    **start_replication_kwargs: t.Any,
+) -> None:
+    """Call ``cursor.start_replication``, retrying while the slot is still active.
+
+    LOG_BASED streams sync one at a time, each on its own replication connection to
+    the same slot. Postgres releases the slot only when the previous stream's
+    walsender exits, which can lag the client-side close, so START_REPLICATION for
+    the next stream occasionally fails with ``ObjectInUse`` ("replication slot ... is
+    active for PID ..."). The failed command leaves the connection usable, so the same
+    cursor is retried after a short pause.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            cursor.start_replication(**start_replication_kwargs)
+            return
+        except psycopg2.errors.ObjectInUse as exc:  # noqa: PERF203 - at most 10 iterations
+            if attempt == attempts:
+                raise
+            logger.warning(
+                "START_REPLICATION attempt %d/%d failed, retrying in %.1fs: %s",
+                attempt,
+                attempts,
+                retry_seconds,
+                str(exc).strip(),
+            )
+            time.sleep(retry_seconds)
+
+
 class PostgresLogBasedStream(SQLStream):
     """Stream class for Postgres log-based streams."""
 
@@ -323,7 +364,9 @@ class PostgresLogBasedStream(SQLStream):
         # get the slot name from the configuration or use the default value
         replication_slot_name = self.config.get("replication_slot_name", "tappostgres")
 
-        logical_replication_cursor.start_replication(
+        start_replication_with_retry(
+            logical_replication_cursor,
+            self.logger,
             slot_name=replication_slot_name,  # use slot name
             decode=True,
             start_lsn=start_lsn,
