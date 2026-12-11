@@ -608,10 +608,11 @@ def test_change_without_commit_lsn_is_emitted_and_logged_once(caplog):
 @pytest.mark.parametrize(
     "boundary",
     [
+        ["commit"],  # the next B is lost: the commit alone must clear the LSN
         ["commit", "malformed"],  # malformed message where the next B should be
         ["malformed"],  # malformed message where the C should be
     ],
-    ids=["after-commit", "instead-of-commit"],
+    ids=["commit-only", "after-commit", "instead-of-commit"],
 )
 def test_commit_lsn_never_carries_into_the_next_transaction(boundary):
     """A lost or unparsable B/C must not leave the next transaction checked against
