@@ -57,7 +57,7 @@ class FakeReplicationCursor:
     """
 
     def __init__(
-        self, messages: list[FakeReplicationMessage] | None = None, wal_end: int = 0
+        self, messages: list[FakeReplicationMessage] | None = None, wal_end: int | None = 0
     ) -> None:
         self._messages = list(messages or [])
         self.feedback_lsns: list[int] = []
@@ -76,7 +76,8 @@ class FakeReplicationCursor:
     def read_message(self):
         if self._messages:
             msg = self._messages.pop(0)
-            self.wal_end = max(self.wal_end, msg.data_start)
+            if self.wal_end is not None:
+                self.wal_end = max(self.wal_end, msg.data_start)
             return msg
         return None
 
@@ -105,17 +106,50 @@ class FakeReplicationConnection:
 @contextmanager
 def patch_replication(cursor: FakeReplicationCursor):
     """
-    Patch ``psycopg2.connect`` and ``select.select`` in ``wal_reader``.
+    Patch ``psycopg2.connect``, ``select.select`` and ``advance_slot`` in ``wal_reader``.
 
     ``select.select`` is patched to immediately return "no readiness" so the
     idle-exit branch fires when the scripted message list is exhausted.
+    ``advance_slot`` (the start-of-run slot move on a regular connection) is a mock
+    the test can inspect.
     """
     conn = FakeReplicationConnection(cursor)
     with (
         patch("tap_postgres.wal_reader.psycopg2.connect", return_value=conn) as p_connect,
         patch("tap_postgres.wal_reader.select.select", return_value=([], [], [])) as p_select,
+        patch("tap_postgres.wal_reader.advance_slot", return_value=True) as p_advance,
     ):
-        yield p_connect, p_select
+        yield SimpleNamespace(connect=p_connect, select=p_select, advance=p_advance)
+
+
+@contextmanager
+def fake_clock(step: float = 0.001):
+    """Patch the reader's monotonic clock: every call moves time forward by ``step``."""
+    now = [1000.0]
+
+    def _tick():
+        now[0] += step
+        return now[0]
+
+    with patch("tap_postgres.wal_reader.time.monotonic", side_effect=_tick):
+        yield now
+
+
+def _lsn(value: int) -> str:
+    return f"{value >> 32:X}/{value & 0xFFFFFFFF:X}"
+
+
+def _begin(commit_lsn: int | None) -> str:
+    """wal2json format-version=2 ``B`` message with ``include-lsn`` (``lsn`` = commit LSN)."""
+    body: dict = {"action": "B"}
+    if commit_lsn is not None:
+        body["lsn"] = _lsn(commit_lsn)
+        body["nextlsn"] = _lsn(commit_lsn + 48)
+    return json.dumps(body)
+
+
+def _commit() -> str:
+    return json.dumps({"action": "C"})
 
 
 # stub stream -- mimics interface that PostgresLogBasedStream exposes to the reader
@@ -276,7 +310,9 @@ def test_start_replication_uses_min_start_lsn_and_escaped_add_tables():
     assert cursor.start_options["decode"] is True
     options = cursor.start_options["options"]
     assert options["format-version"] == 2
-    assert options["include-transaction"] is False
+    # B/C messages carry the commit LSN used by the per-stream filter
+    assert options["include-transaction"] is True
+    assert options["include-lsn"] is True
     # FQNs are escape_for_add_tables()'d and joined with commas
     add_tables = options["add-tables"]
     assert "public.users" in add_tables
@@ -304,21 +340,27 @@ def test_routes_message_to_correct_stream_by_fqn():
 
 
 def test_drops_messages_below_per_stream_start_lsn():
-    """Stream B with start_lsn=200 must NOT see a message at LSN 150."""
+    """Stream B with start_lsn=200 must NOT see a transaction committed at LSN 150."""
     s_a = StubStream("public", "a", start_lsn=100)
     s_b = StubStream("public", "b", start_lsn=200)
-    reader = _build_reader([s_a, s_b])
+    reader = _build_reader([s_a, s_b], idle_exit=1)
 
     msgs = [
-        # Below B's start_lsn but above A's: A sees it, B does not.
-        FakeReplicationMessage(_wal_payload("public", "b", id=1), data_start=150),
-        # Above both — both eligible (this is a B message, B sees it).
-        FakeReplicationMessage(_wal_payload("public", "b", id=2), data_start=250),
-        # A always eligible above 100.
+        # A and C before the transaction that committed below B's start_lsn but above A's
+        FakeReplicationMessage(_begin(130), data_start=115),
         FakeReplicationMessage(_wal_payload("public", "a", id=3), data_start=120),
+        FakeReplicationMessage(_commit(), data_start=135),
+        # committed at 150: below B's start_lsn but above A's, so B does not see it
+        FakeReplicationMessage(_begin(150), data_start=140),
+        FakeReplicationMessage(_wal_payload("public", "b", id=1), data_start=145),
+        FakeReplicationMessage(_commit(), data_start=155),
+        # committed at 250: above both
+        FakeReplicationMessage(_begin(250), data_start=240),
+        FakeReplicationMessage(_wal_payload("public", "b", id=2), data_start=245),
+        FakeReplicationMessage(_commit(), data_start=255),
     ]
-    cursor = FakeReplicationCursor(messages=msgs, wal_end=250)
-    with patch_replication(cursor):
+    cursor = FakeReplicationCursor(messages=msgs, wal_end=255)
+    with patch_replication(cursor), fake_clock():
         reader.run()
 
     assert [r["id"] for r in s_a.emitted] == [3]
@@ -348,7 +390,8 @@ def test_unroutable_message_increments_counter_and_does_not_crash():
 def test_truncate_and_transaction_messages_do_not_emit():
     """Action ``T`` (truncate) and ``B``/``C`` (transaction) yield no records."""
     s = StubStream("public", "users")
-    reader = _build_reader([s])
+    # B/C do not reset the idle timer, so give the loop room to read past them
+    reader = _build_reader([s], idle_exit=1)
 
     msgs = [
         # Truncate has schema/table, but consume() returns None.
@@ -363,11 +406,13 @@ def test_truncate_and_transaction_messages_do_not_emit():
         FakeReplicationMessage(_wal_payload("public", "users", id=42), data_start=13),
     ]
     cursor = FakeReplicationCursor(messages=msgs, wal_end=13)
-    with patch_replication(cursor):
+    with patch_replication(cursor), fake_clock():
         reader.run()
 
     assert s.emitted == [{"id": 42, "_sdc_deleted_at": None, "_sdc_lsn": 13}]
     assert reader.records_emitted == 1
+    assert reader.records_malformed == 0
+    assert reader.records_unroutable == 0
 
 
 def test_periodic_state_flush_fires_on_cadence(monkeypatch):
@@ -392,10 +437,14 @@ def test_periodic_state_flush_fires_on_cadence(monkeypatch):
     assert reader._state_flush_callback.call_count >= 2
 
 
-def test_send_feedback_uses_max_lsn_seen_on_cadence(monkeypatch):
-    """When the feedback interval elapses, send_feedback uses max_lsn_seen."""
-    monkeypatch.setattr(SingleConnectionWALReader, "FEEDBACK_INTERVAL", 0)
-    s = StubStream("public", "users")
+def test_no_send_feedback_on_replication_cursor(monkeypatch):
+    """The replication cursor never confirms a position: not at start, mid-run or end.
+
+    An explicit flush position makes psycopg2 confirm the server's WAL end on every
+    keepalive, which would move the slot past records the target has not saved.
+    """
+    monkeypatch.setattr(SingleConnectionWALReader, "STATE_FLUSH_INTERVAL", 0)
+    s = StubStream("public", "users", start_lsn=50)
     reader = _build_reader([s])
 
     msgs = [
@@ -406,12 +455,242 @@ def test_send_feedback_uses_max_lsn_seen_on_cadence(monkeypatch):
     with patch_replication(cursor):
         reader.run()
 
-    # initial feedback at start_lsn=0, then in-loop feedbacks once max_lsn>0,
-    # then the final advance feedback; assert max_lsn_seen=200 made it in
-    assert 200 in cursor.feedback_lsns
+    assert cursor.feedback_lsns == []
+    assert s.get_context_state(None)["replication_key_value"] == 300
 
 
-def test_idle_exit_advances_slot_and_state_for_all_streams():
+def test_no_send_feedback_on_cap_exit():
+    """A max-run exit also leaves the slot alone, and bookmarks stop at max_lsn_seen."""
+    s = StubStream("public", "users", start_lsn=10)
+    reader = _build_reader([s], max_run=5, idle_exit=10_000)
+    msgs = [FakeReplicationMessage(_wal_payload("public", "users", id=1), data_start=100)]
+    cursor = FakeReplicationCursor(messages=msgs, wal_end=900)
+    with patch_replication(cursor), fake_clock(step=0.5):
+        reader.run()
+
+    assert cursor.feedback_lsns == []
+    assert s.get_context_state(None)["replication_key_value"] == 100
+
+
+def test_slot_advanced_once_at_start_to_min_saved_bookmark():
+    """Before START_REPLICATION, the slot moves to the lowest bookmark this run was given."""
+    s_a = StubStream("public", "a", start_lsn=500)
+    s_b = StubStream("public", "b", start_lsn=200)
+    reader = _build_reader([s_a, s_b])
+    cursor = FakeReplicationCursor(messages=[], wal_end=900)
+    with patch_replication(cursor) as p:
+        reader.run()
+
+    p.advance.assert_called_once()
+    _dsn, slot, target, _logger = p.advance.call_args.args
+    assert (slot, target) == ("testslot", 200)
+
+
+def test_slot_not_advanced_when_a_stream_has_no_bookmark():
+    """A stream without a bookmark makes the minimum 0: the slot stays where it is."""
+    s_a = StubStream("public", "a", start_lsn=500)
+    s_new = StubStream("public", "new", start_lsn=0)
+    reader = _build_reader([s_a, s_new])
+    cursor = FakeReplicationCursor(messages=[], wal_end=900)
+    with patch_replication(cursor) as p:
+        reader.run()
+
+    p.advance.assert_not_called()
+
+
+def test_failed_slot_advance_does_not_stop_the_run():
+    """``advance_slot`` reports failure (it logs its own WARNING); the read still runs."""
+    s = StubStream("public", "users", start_lsn=10)
+    reader = _build_reader([s])
+    msgs = [FakeReplicationMessage(_wal_payload("public", "users", id=1), data_start=20)]
+    cursor = FakeReplicationCursor(messages=msgs, wal_end=30)
+    with patch_replication(cursor) as p:
+        p.advance.return_value = False
+        reader.run()
+
+    assert cursor.started is True
+    assert reader.records_emitted == 1
+
+
+def test_idle_exit_without_wal_end_uses_max_lsn_seen():
+    """No ``wal_end`` from the server: bookmarks move to ``max_lsn_seen``, never to the
+    server's flush position, which can be past a commit that was not sent yet."""
+    s = StubStream("public", "users", start_lsn=10)
+    reader = _build_reader([s])
+    msgs = [FakeReplicationMessage(_wal_payload("public", "users", id=1), data_start=40)]
+    cursor = FakeReplicationCursor(messages=msgs, wal_end=None)
+    with (
+        patch_replication(cursor),
+        patch("tap_postgres._wal_helpers.query_current_wal_lsn", return_value=10**9),
+    ):
+        reader.run()
+
+    assert s.get_context_state(None)["replication_key_value"] == 40
+
+
+# per-stream commit-LSN filter
+
+
+def test_transaction_committed_after_bookmark_is_emitted_whole():
+    """Changes below the bookmark in a transaction that commits above it are not delivered
+    yet (the transaction was open when the bookmark was taken): emit them."""
+    s = StubStream("public", "users", start_lsn=1000)
+    reader = _build_reader([s], idle_exit=1)
+    msgs = [
+        FakeReplicationMessage(_begin(1500), data_start=900),
+        FakeReplicationMessage(_wal_payload("public", "users", id=1), data_start=900),
+        FakeReplicationMessage(_wal_payload("public", "users", id=2), data_start=950),
+        FakeReplicationMessage(_commit(), data_start=1548),
+    ]
+    cursor = FakeReplicationCursor(messages=msgs, wal_end=1548)
+    with patch_replication(cursor), fake_clock():
+        reader.run()
+
+    assert [r["id"] for r in s.emitted] == [1, 2]
+    assert reader.records_filtered_by_lsn == 0
+
+
+def test_transaction_committed_below_bookmark_is_dropped_only_for_that_stream():
+    """Commit below B's bookmark: delivered to B before, so dropped; A's is lower, so emitted."""
+    s_a = StubStream("public", "a", start_lsn=100)
+    s_b = StubStream("public", "b", start_lsn=2000)
+    reader = _build_reader([s_a, s_b], idle_exit=1)
+    msgs = [
+        FakeReplicationMessage(_begin(1500), data_start=1400),
+        FakeReplicationMessage(_wal_payload("public", "b", id=1), data_start=1400),
+        FakeReplicationMessage(_wal_payload("public", "a", id=2), data_start=1450),
+        FakeReplicationMessage(_commit(), data_start=1548),
+    ]
+    cursor = FakeReplicationCursor(messages=msgs, wal_end=1548)
+    with patch_replication(cursor), fake_clock():
+        reader.run()
+
+    assert [r["id"] for r in s_a.emitted] == [2]
+    assert s_b.emitted == []
+    assert reader.records_filtered_by_lsn == 1
+
+
+def test_commit_lsn_equal_to_bookmark_is_emitted():
+    """Drop only when commit LSN < bookmark: a commit record can start exactly at it."""
+    s = StubStream("public", "users", start_lsn=1500)
+    reader = _build_reader([s], idle_exit=1)
+    msgs = [
+        FakeReplicationMessage(_begin(1500), data_start=1400),
+        FakeReplicationMessage(_wal_payload("public", "users", id=7), data_start=1400),
+        FakeReplicationMessage(_commit(), data_start=1548),
+    ]
+    cursor = FakeReplicationCursor(messages=msgs, wal_end=1548)
+    with patch_replication(cursor), fake_clock():
+        reader.run()
+
+    assert [r["id"] for r in s.emitted] == [7]
+
+
+def test_change_without_commit_lsn_is_emitted_and_logged_once(caplog):
+    """No ``B`` seen (or no ``lsn`` in it): emit rather than risk dropping; warn once."""
+    s = StubStream("public", "users", start_lsn=1000)
+    reader = _build_reader([s], idle_exit=1)
+    msgs = [
+        FakeReplicationMessage(_wal_payload("public", "users", id=1), data_start=500),
+        FakeReplicationMessage(_wal_payload("public", "users", id=2), data_start=600),
+        FakeReplicationMessage(_begin(None), data_start=700),
+        FakeReplicationMessage(_wal_payload("public", "users", id=3), data_start=700),
+    ]
+    cursor = FakeReplicationCursor(messages=msgs, wal_end=800)
+    with patch_replication(cursor), fake_clock(), caplog.at_level(logging.WARNING):
+        reader.run()
+
+    assert [r["id"] for r in s.emitted] == [1, 2, 3]
+    warnings = [r for r in caplog.records if "without a transaction commit LSN" in r.message]
+    assert len(warnings) == 1
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        ["commit", "malformed"],  # malformed message where the next B should be
+        ["malformed"],  # malformed message where the C should be
+    ],
+    ids=["after-commit", "instead-of-commit"],
+)
+def test_commit_lsn_never_carries_into_the_next_transaction(boundary):
+    """A lost or unparsable B/C must not leave the next transaction checked against
+    an older, lower commit LSN (that would drop its rows)."""
+    s = StubStream("public", "users", start_lsn=500)
+    reader = _build_reader([s], idle_exit=1)
+    msgs = [
+        FakeReplicationMessage(_begin(100), data_start=90),
+        FakeReplicationMessage(_wal_payload("public", "users", id=1), data_start=90),
+    ]
+    lsn = 150
+    for kind in boundary:
+        payload = _commit() if kind == "commit" else "{not json{"
+        msgs.append(FakeReplicationMessage(payload, data_start=lsn))
+        lsn += 10
+    msgs.append(FakeReplicationMessage(_wal_payload("public", "users", id=2), data_start=600))
+    cursor = FakeReplicationCursor(messages=msgs, wal_end=700)
+    with patch_replication(cursor), fake_clock():
+        reader.run()
+
+    # id=1 belongs to a transaction committed at 100 < 500: already delivered
+    assert [r["id"] for r in s.emitted] == [2]
+
+
+def test_begin_and_commit_messages_raise_max_lsn_seen():
+    """B/C positions count toward ``max_lsn_seen`` like any other message."""
+    s = StubStream("public", "users", start_lsn=10)
+    reader = _build_reader([s], idle_exit=1)
+    msgs = [
+        FakeReplicationMessage(_begin(70), data_start=50),
+        FakeReplicationMessage(_commit(), data_start=80),
+    ]
+    cursor = FakeReplicationCursor(messages=msgs, wal_end=None)
+    with patch_replication(cursor), fake_clock():
+        reader.run()
+
+    assert s.get_context_state(None)["replication_key_value"] == 80
+
+
+class EndlessTransactionsCursor(FakeReplicationCursor):
+    """One change to a registered table, then B/C of other tables' transactions forever,
+    never pausing (like a busy source with hit/audit tables outside ``add-tables``)."""
+
+    def __init__(self) -> None:
+        super().__init__(messages=[], wal_end=0)
+        self._lsn = 100
+        self._sent_change = False
+        self._next_is_begin = True
+
+    def read_message(self):
+        self._lsn += 10
+        # the server reports a position past the last message (keepalive-style), so an
+        # idle exit (bookmark = wal_end) is told apart from a cap exit (= max_lsn_seen)
+        self.wal_end = self._lsn + 3
+        if not self._sent_change:
+            self._sent_change = True
+            return FakeReplicationMessage(_wal_payload("public", "users", id=1), self._lsn)
+        payload = _begin(self._lsn + 5) if self._next_is_begin else _commit()
+        self._next_is_begin = not self._next_is_begin
+        return FakeReplicationMessage(payload, self._lsn)
+
+
+def test_idle_exit_fires_while_begin_commit_never_pause():
+    """B/C do not reset the idle timer and the idle check runs on every pass, so a run
+    on a busy source ends by idle exit (caught up), not at the max-run cap."""
+    s = StubStream("public", "users", start_lsn=10)
+    reader = _build_reader([s], max_run=600, idle_exit=60)
+    cursor = EndlessTransactionsCursor()
+    with patch_replication(cursor) as p, fake_clock(step=0.5):
+        reader.run()
+
+    assert p.select.call_count == 0  # the socket was never quiet
+    assert [r["id"] for r in s.emitted] == [1]
+    # idle exit (caught up) moves bookmarks to wal_end; a cap exit would use max_lsn_seen
+    assert s.get_context_state(None)["replication_key_value"] == cursor.wal_end
+    assert reader.records_malformed == 0
+
+
+def test_idle_exit_advances_state_for_all_streams():
     """On idle-exit, every stream's ``replication_key_value`` advances to wal_end."""
     s_a = StubStream("public", "a", start_lsn=10)
     s_b = StubStream("public", "b", start_lsn=20)
@@ -429,8 +708,8 @@ def test_idle_exit_advances_slot_and_state_for_all_streams():
     assert s_a.get_context_state(None)["replication_key_value"] == advanced_to
     assert s_b.get_context_state(None)["replication_key_value"] == advanced_to
     assert s_a.get_context_state(None)["replication_key"] == "_sdc_lsn"
-    # final feedback should have been sent at the advanced LSN
-    assert advanced_to in cursor.feedback_lsns
+    # the slot is not moved at the end of a run; the next run does it
+    assert cursor.feedback_lsns == []
 
 
 def test_timeout_exit_no_advance_past_unread_backlog():

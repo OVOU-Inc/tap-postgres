@@ -110,3 +110,90 @@ def test_string_array_column():
     test_runner.sync_all()
     assert test_runner.record_messages[0]["record"]["data"] == ["1", "2"]
     assert test_runner.record_messages[1]["record"]["data"] == ['This is a "test"', "2"]
+
+
+def _single_pass_catalog(tap: TapPostgres, table_name: str) -> Catalog:
+    tap_catalog = Catalog.from_dict(tap.catalog_dict)
+    for stream in tap_catalog.streams:
+        selected = stream.stream == f"public-{table_name}"
+        if selected:
+            stream.replication_method = "LOG_BASED"
+            stream.replication_key = "_sdc_lsn"
+        for metadata in stream.metadata.values():
+            metadata.selected = selected
+            if selected and isinstance(metadata, StreamMetadata):
+                metadata.forced_replication_method = "LOG_BASED"
+    return tap_catalog
+
+
+def _single_pass_sync(config: dict, catalog: Catalog, state: dict | None) -> PostgresTestRunner:
+    runner = PostgresTestRunner(
+        tap_class=TapPostgres, config=config, catalog=catalog, state=state or {}
+    )
+    runner.sync_all()
+    return runner
+
+
+def test_single_pass_emits_transaction_committed_after_bookmark():
+    """A transaction open across a run boundary is delivered by the next run.
+
+    Run 2 ends (idle exit) while the transaction is open, with its bookmark past the
+    transaction's insert. The transaction then commits, Postgres sends it whole in run
+    3, and its insert must be emitted although its LSN is below run 3's bookmark.
+    """
+    table_name = "test_straddling_txn"
+    engine = sa.create_engine(
+        sa.engine.URL.create(
+            "postgresql",
+            username=LOG_BASED_CONFIG["user"],
+            password=LOG_BASED_CONFIG["password"],
+            host=LOG_BASED_CONFIG["host"],
+            port=LOG_BASED_CONFIG["port"],
+            database=LOG_BASED_CONFIG["database"],
+        ),
+        future=True,
+    )
+    metadata_obj = sa.MetaData()
+    table = sa.Table(
+        table_name,
+        metadata_obj,
+        sa.Column("id", BIGINT, primary_key=True),
+        sa.Column("data", TEXT, nullable=True),
+    )
+    with engine.begin() as conn:
+        table.drop(conn, checkfirst=True)
+        metadata_obj.create_all(conn)
+        conn.execute(table.insert().values(id=1, data="before"))
+
+    config = {
+        **LOG_BASED_CONFIG,
+        "log_based_single_connection": True,
+        "replication_idle_exit_seconds": 3,
+        "replication_max_run_seconds": 60,
+    }
+    catalog = _single_pass_catalog(TapPostgres(config=config), table_name)
+
+    run_1 = _single_pass_sync(config, catalog, None)
+    state = run_1.state_messages[-1]["value"]
+
+    open_txn = engine.connect()
+    open_txn.execute(table.insert().values(id=2, data="open across runs"))
+    try:
+        with engine.begin() as conn:
+            conn.execute(table.insert().values(id=3, data="committed during run 2"))
+
+        run_2 = _single_pass_sync(config, catalog, state)
+        state = run_2.state_messages[-1]["value"]
+        ids_2 = {m["record"]["id"] for m in run_2.record_messages}
+        assert 3 in ids_2
+        assert 2 not in ids_2
+        bookmark = state["bookmarks"][f"public-{table_name}"]["replication_key_value"]
+        open_txn.commit()
+    finally:
+        open_txn.close()
+
+    run_3 = _single_pass_sync(config, catalog, state)
+    lsn_by_id = {m["record"]["id"]: m["record"]["_sdc_lsn"] for m in run_3.record_messages}
+    assert 2 in lsn_by_id
+    # the insert's LSN is below the bookmark: only the commit LSN decides delivery
+    assert lsn_by_id[2] < bookmark

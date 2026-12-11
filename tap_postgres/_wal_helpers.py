@@ -124,7 +124,7 @@ def query_current_wal_lsn(dsn: str, logger: logging.Logger) -> int | None:
                 row = cur.fetchone()
                 if row is None:
                     return None
-                return _lsn_str_to_int(row[0])
+                return lsn_str_to_int(row[0])
         finally:
             conn.close()
     except Exception as exc:
@@ -132,7 +132,62 @@ def query_current_wal_lsn(dsn: str, logger: logging.Logger) -> int | None:
         return None
 
 
-def _lsn_str_to_int(lsn_str: str) -> int:
+def advance_slot(dsn: str, slot_name: str, target_lsn: int, logger: logging.Logger) -> bool:
+    """Move a logical slot's confirmed position forward to ``target_lsn``, never backward.
+
+    Runs ``pg_replication_slot_advance`` on a regular (non-replication) connection.
+    Postgres refuses a target below the slot's ``confirmed_flush_lsn``, so the call is
+    skipped unless ``target_lsn`` is ahead of it. Any failure is logged as a WARNING and
+    returns False: the slot stays where it was, which only retains more WAL.
+
+    Returns:
+        True if the slot was advanced.
+    """
+    target = int_to_lsn_str(target_lsn)
+    try:
+        conn = psycopg2.connect(dsn)
+        try:
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT confirmed_flush_lsn::text FROM pg_replication_slots "
+                    "WHERE slot_name = %s",
+                    (slot_name,),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    logger.warning(
+                        "Could not advance replication slot %s to %s: slot not found",
+                        slot_name,
+                        target,
+                    )
+                    return False
+                confirmed = lsn_str_to_int(row[0]) if row[0] else 0
+                if target_lsn <= confirmed:
+                    return False
+                cur.execute(
+                    "SELECT pg_replication_slot_advance(%s, %s::pg_lsn)", (slot_name, target)
+                )
+                logger.info(
+                    "Advanced replication slot %s from %s to %s (last saved bookmark)",
+                    slot_name,
+                    row[0],
+                    target,
+                )
+                return True
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning("Could not advance replication slot %s to %s: %s", slot_name, target, exc)
+        return False
+
+
+def lsn_str_to_int(lsn_str: str) -> int:
     """Convert a Postgres LSN string (e.g. '6/4A3B2C10') to an int."""
     hi, lo = lsn_str.split("/")
     return (int(hi, 16) << 32) + int(lo, 16)
+
+
+def int_to_lsn_str(lsn: int) -> str:
+    """Convert an int LSN to Postgres's text form (e.g. '6/4A3B2C10')."""
+    return f"{lsn >> 32:X}/{lsn & 0xFFFFFFFF:X}"

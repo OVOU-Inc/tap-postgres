@@ -17,10 +17,11 @@ import psycopg2
 from psycopg2 import extras
 
 from tap_postgres._wal_helpers import (
+    advance_slot,
     build_add_tables_option,
+    lsn_str_to_int,
     normalize_fqn,
     parse_wal_message,
-    query_current_wal_lsn,
 )
 
 if t.TYPE_CHECKING:
@@ -33,29 +34,38 @@ class SingleConnectionWALReader:
 
     Initialize one instance, and call ``run()`, once per tap run. Responsible for:
 
+    - moving the replication slot forward to the lowest saved bookmark, once, before
+      reading (on a regular connection, see "Slot position" below)
     - opening one ``LogicalReplicationConnection``
     - starting replication with ``start_lsn = min(bookmark for all streams)``
       and ``add-tables`` listing every registered table
     - reading wal2json messages in a loop, bounded by ``replication_max_run_seconds``
-      and exiting early after ``replication_idle_exit_seconds`` of no data
+      and exiting early after ``replication_idle_exit_seconds`` without a change to a
+      registered table
     - parsing each message, dispatching to the correct stream via ``normalize_fqn()``,
       and calling ``stream.emit_record(row)`` for records that pass the per-stream
-      LSN filter
+      commit-LSN filter
     - emitting STATE messages on a 30s cadence via ``state_flush_callback``
-    - sending replication-slot feedback on a 30s cadence, using the maximum LSN
-      seen so far as the flush point
-    - advancing the slot and per-stream bookmarks to the server's current WAL tip
-      on exit (same as ``_advance_slot_and_state``, but for all streams at once)
+    - moving every stream's bookmark to the server's WAL position on exit
 
-    Per-stream LSN filtering: when ``min(start_lsn)`` is used to open the connection,
-    some messages will have LSN below some streams' individual bookmarks. Those messages
-    are already-processed for those streams and must be dropped, *not* re-emitted.
-    Each stream's own ``start_lsn`` is used to filter dispatches to it.
+    Slot position: the reader never confirms a position on the replication connection.
+    Records it emits are only safe once the target has loaded them and Meltano has saved
+    the STATE that follows, which happens after this process is done. So the slot is
+    moved at the *start* of the next run, to the lowest bookmark that run was given
+    (i.e. the saved one). A run killed at any point leaves the slot at or below the
+    saved state, and the next run reads the same changes again.
+
+    Per-stream filtering: when ``min(start_lsn)`` is used to open the connection,
+    some transactions are already delivered for streams with a higher bookmark.
+    Postgres sends transactions whole, in commit order, so a transaction whose commit
+    LSN is below a stream's bookmark was delivered to it before; one that commits at
+    or after the bookmark was not, even if some of its changes are below it (a
+    transaction that was still open when the bookmark was taken). The commit LSN comes
+    from the wal2json ``B`` message (``include-transaction`` + ``include-lsn``).
     """
 
     STATUS_INTERVAL = 10  # seconds between server keep-alives
     SELECT_TIMEOUT = 1.0  # seconds to block in select() when no message
-    FEEDBACK_INTERVAL = 30  # seconds between send_feedback calls
     STATE_FLUSH_INTERVAL = 30  # seconds between STATE message emissions
 
     def __init__(  # noqa: PLR0913
@@ -75,7 +85,7 @@ class SingleConnectionWALReader:
             connection_parameters: Database connection parameters (shared with the tap)
             replication_slot_name: Name of the wal2json replication slot
             max_run_seconds: Hard upper bound on run duration
-            idle_exit_seconds: Exit if no data messages arrive for this long
+            idle_exit_seconds: Exit if no change to a registered table arrives for this long
             streams: All selected LOG_BASED streams. Must be non-empty.
             state_flush_callback: Called every ``STATE_FLUSH_INTERVAL`` seconds to emit
                 a Singer STATE message. The callback reads the tap's current state dict
@@ -113,6 +123,11 @@ class SingleConnectionWALReader:
                 )
             self._streams_by_fqn[fqn] = (stream, start_lsn)
 
+        # commit LSN of the transaction being read, from its wal2json "B" message;
+        # None outside a transaction or when the "B" message was not seen
+        self._current_commit_lsn: int | None = None
+        self._warned_missing_commit_lsn = False
+
         self.records_emitted = 0
         self.records_filtered_by_lsn = 0
         self.records_unroutable = 0
@@ -124,11 +139,12 @@ class SingleConnectionWALReader:
     def run(self) -> None:
         """Execute single-connection WAL read loop.
 
-        This is synchronous and blocks until either: no data message has arrived
-        for ``idle_exit_seconds`` OR ``max_run_seconds`` has elapsed. On exit, advances
-        the replication slot and streams' bookmarks. On idle exit (backlog drained),
-        the target is the current WAL tip; on ``max_run_seconds`` exit the target is
-        the max LSN actually dispatched, so unread backlog messages aren't skipped over.
+        This is synchronous and blocks until either: no change to a registered table
+        has arrived for ``idle_exit_seconds`` OR ``max_run_seconds`` has elapsed. On
+        exit, moves the streams' bookmarks (not the slot). On idle exit (backlog
+        drained), the target is the WAL position the server last reported; on
+        ``max_run_seconds`` exit it is the max LSN actually read, so unread backlog
+        messages aren't skipped over.
         """
         global_start_lsn = min(start_lsn for _, start_lsn in self._streams_by_fqn.values())
         add_tables = build_add_tables_option(
@@ -146,13 +162,25 @@ class SingleConnectionWALReader:
             global_start_lsn,
         )
 
+        # release WAL up to the saved state, before START_REPLICATION takes the slot;
+        # a stream without a bookmark (0) keeps the slot where it is
+        if global_start_lsn > 0:
+            advance_slot(
+                self._connection_parameters.render_as_psycopg2_dsn(),
+                self._replication_slot_name,
+                global_start_lsn,
+                self._logger,
+            )
+
         conn = psycopg2.connect(
             self._connection_parameters.render_as_psycopg2_dsn(),
             connection_factory=extras.LogicalReplicationConnection,
         )
         cursor = conn.cursor()
         try:
-            cursor.send_feedback(flush_lsn=global_start_lsn)
+            # no send_feedback() on this cursor, ever: once a flush position is set
+            # explicitly, psycopg2 confirms the server's WAL end on every keepalive,
+            # which would move the slot past records the target has not saved yet
             cursor.start_replication(
                 slot_name=self._replication_slot_name,
                 decode=True,
@@ -160,20 +188,23 @@ class SingleConnectionWALReader:
                 status_interval=self.STATUS_INTERVAL,
                 options={
                     "format-version": 2,
-                    "include-transaction": False,
+                    "include-transaction": True,
+                    "include-lsn": True,
                     "add-tables": add_tables,
                 },
             )
             max_lsn_seen, caught_up = self._run_loop(cursor)
-            # how far is it safe to release WAL and advance bookmarks?
-            # if "caught up": all matching records up to the tip have been drained,
-            # so advance to the server tip and release WAL to prevent unbounded retention
+            # how far is it safe to move bookmarks?
+            # if "caught up": every message up to the server's reported position has
+            # been read, so move to that position
             # if not "caught up": unread matching records may sit between max_lsn_seen
             # and the WAL tip, so cap at max_lsn_seen to avoid skipping them on next run
             advance_to_lsn = (
-                self._current_wal_tip(cursor, global_start_lsn) if caught_up else max_lsn_seen
+                self._current_wal_tip(cursor, global_start_lsn, max_lsn_seen)
+                if caught_up
+                else max_lsn_seen
             )
-            self._advance_slot_and_state_all(cursor, global_start_lsn, advance_to_lsn)
+            self._advance_state_all(global_start_lsn, advance_to_lsn)
         finally:
             cursor.close()
             conn.close()
@@ -194,16 +225,20 @@ class SingleConnectionWALReader:
     def _run_loop(self, cursor: extras.ReplicationCursor) -> tuple[int, bool]:
         """Inner read / dispatch / periodic-flush loop.
 
+        The idle check runs on every pass, not only when the socket is quiet: wal2json
+        sends a ``B``/``C`` pair for every transaction in the database, so on a busy
+        source the socket is never quiet even when no registered table changes.
+
         Returns:
             (max_lsn_seen, caught_up), where ``max_lsn_seen`` is the highest WAL LSN
-            actually read and dispatched -- over *all* messages, before per-stream
-            filtering -- and ``caught_up`` is True iff the run loop exited because
-            the stream went idle (backlog drained) and False if it exited because
-            ``max_run_seconds`` budget was hit with WAL possibly still unread.
+            actually read -- over *all* messages, including ``B``/``C``, before
+            per-stream filtering -- and ``caught_up`` is True iff the run loop exited
+            because no registered table changed for ``idle_exit_seconds`` and False if
+            it exited because ``max_run_seconds`` budget was hit with WAL possibly
+            still unread.
         """
         run_start = time.monotonic()
         last_data_message = run_start
-        last_feedback = run_start
         last_state_flush = run_start
         max_lsn_seen = 0
 
@@ -223,43 +258,38 @@ class SingleConnectionWALReader:
                 self._state_flush_callback()
                 last_state_flush = now
 
-            # periodic replication-slot feedback
-            if max_lsn_seen > 0 and now - last_feedback >= self.FEEDBACK_INTERVAL:
-                try:
-                    cursor.send_feedback(flush_lsn=max_lsn_seen)
-                    last_feedback = now
-                except Exception as exc:
-                    self._logger.warning("send_feedback failed: %s", exc)
-
             # read the next WAL message
             message = cursor.read_message()
             if message is not None:
-                last_data_message = time.monotonic()
-                self._dispatch(cursor, message)
                 max_lsn_seen = max(max_lsn_seen, message.data_start)
-                continue
+                if self._dispatch(cursor, message):
+                    last_data_message = time.monotonic()
+                    continue  # a change was just read; keep draining
+            else:
+                # no message available -- block briefly
+                with contextlib.suppress(InterruptedError):
+                    select.select([cursor], [], [], self.SELECT_TIMEOUT)
 
-            # no message available -- block briefly and check idle exit
-            try:
-                ready = select.select([cursor], [], [], self.SELECT_TIMEOUT)[0]
-            except InterruptedError:
-                ready = [cursor]
-
-            if not ready:
-                data_idle = time.monotonic() - last_data_message
-                if data_idle >= self._idle_exit_seconds:
-                    self._logger.info(
-                        "No data for %.0f s, ending WAL read (%d records emitted in %.0f s)",
-                        data_idle,
-                        self.records_emitted,
-                        time.monotonic() - run_start,
-                    )
-                    return (max_lsn_seen, True)  # idle exit: backlog drained
+            data_idle = time.monotonic() - last_data_message
+            if data_idle >= self._idle_exit_seconds:
+                self._logger.info(
+                    "No data for %.0f s, ending WAL read (%d records emitted in %.0f s)",
+                    data_idle,
+                    self.records_emitted,
+                    time.monotonic() - run_start,
+                )
+                return (max_lsn_seen, True)  # idle exit: backlog drained
 
     def _dispatch(
         self, cursor: extras.ReplicationCursor, message: extras.ReplicationMessage
-    ) -> None:
-        """Parse one WAL message and hand it to the owning stream."""
+    ) -> bool:
+        """Parse one WAL message and hand it to the owning stream.
+
+        Returns:
+            True when the message is about a registered table (or could not be parsed,
+            so might be), which resets the idle-exit timer. ``B``/``C`` messages return
+            False: they arrive for every transaction in the database.
+        """
         # parse (+pre-parse text[] values) while the cursor is alive
         payload = parse_wal_message(message.payload, cursor)
         if payload is None:
@@ -268,14 +298,24 @@ class SingleConnectionWALReader:
                 message.payload,
             )
             self.records_malformed += 1
-            return
+            # this could have been a "B" or "C": never check later changes against
+            # the commit LSN of an earlier transaction
+            self._current_commit_lsn = None
+            return True
 
-        # non-data messages (transactions, truncates) have no schema/table
-        # consume() returns None for them and we're done
+        action = payload.get("action")
+        if action in ("B", "C"):
+            commit_lsn = payload.get("lsn") if action == "B" else None
+            self._current_commit_lsn = (
+                lsn_str_to_int(commit_lsn) if isinstance(commit_lsn, str) else None
+            )
+            return False
+
+        # other non-data messages (e.g. messages without a table) have no schema/table
         schema_name = payload.get("schema")
         table_name = payload.get("table")
         if schema_name is None or table_name is None:
-            return
+            return False
 
         fqn = normalize_fqn(schema_name, table_name)
         routed = self._streams_by_fqn.get(fqn)
@@ -285,46 +325,49 @@ class SingleConnectionWALReader:
             # in logs is a signal to investigate (e.g. a normalize_fqn format mismatch)
             self.records_unroutable += 1
             self._logger.warning("Received message for unregistered table %s; dropping", fqn)
-            return
+            return True
 
         stream, stream_start_lsn = routed
 
-        # per-stream LSN filter: because start_replication was opened at min(start_lsn),
-        # streams with higher bookmarks will see some already-processed messages
-        # it's safe to drop them silently
-        if message.data_start < stream_start_lsn:
+        # per-stream commit-LSN filter: because start_replication was opened at
+        # min(start_lsn), streams with higher bookmarks will see transactions that were
+        # already delivered to them (commit LSN below their bookmark); drop those.
+        # A transaction that commits at or after the bookmark was not delivered yet,
+        # even when some of its changes have lower LSNs, so it is emitted whole.
+        commit_lsn = self._current_commit_lsn
+        if commit_lsn is None:
+            if not self._warned_missing_commit_lsn:
+                self._logger.warning(
+                    "Change for %s arrived without a transaction commit LSN; emitting it "
+                    "(it may be a duplicate). Logged once per run.",
+                    fqn,
+                )
+                self._warned_missing_commit_lsn = True
+        elif commit_lsn < stream_start_lsn:
             self.records_filtered_by_lsn += 1
-            return
+            return True
 
         row = stream.consume(payload, message.data_start)
-        if not row:
-            return
+        if row:
+            stream.emit_record(row)
+            self.records_emitted += 1
+            self.records_emitted_by_fqn[fqn] += 1
+        return True
 
-        stream.emit_record(row)
-        self.records_emitted += 1
-        self.records_emitted_by_fqn[fqn] += 1
-
-    def _advance_slot_and_state_all(
-        self, cursor: extras.ReplicationCursor, start_lsn: int, flush_lsn: int | None
-    ) -> None:
-        """Advance the slot and every stream's bookmark to ``flush_lsn``.
+    def _advance_state_all(self, start_lsn: int, flush_lsn: int | None) -> None:
+        """Move every stream's bookmark to ``flush_lsn``; the slot is not touched.
 
         ``flush_lsn`` is the already-resolved safe target chosen by ``run()``, which is
-        the WAL tip on idle exit or the max LSN actually dispatched. Mirrors
-        ``PostgresLogBasedStream._advance_slot_and_state`` but applies the result
-        to every registered stream. A no-op if ``flush_lsn`` is not ahead of ``start_lsn``.
+        the server's reported WAL position on idle exit or the max LSN actually read.
+        The slot follows at the start of the next run, once Meltano has saved this
+        state. A no-op if ``flush_lsn`` is not ahead of ``start_lsn``.
         """
         if flush_lsn is None or flush_lsn <= start_lsn:
             return
 
-        try:
-            cursor.send_feedback(flush_lsn=flush_lsn)
-        except Exception as exc:
-            self._logger.warning("Final send_feedback failed: %s", exc)
-            return
-
         self._logger.info(
-            "Advanced replication slot from %d to %d (delta %.2f MB)",
+            "Advanced bookmarks from %d to %d (delta %.2f MB); the replication slot "
+            "follows at the start of the next run",
             start_lsn,
             flush_lsn,
             (flush_lsn - start_lsn) / (1024 * 1024),
@@ -343,22 +386,18 @@ class SingleConnectionWALReader:
         # one final STATE emission so the next run picks up the advance
         self._state_flush_callback()
 
-    def _current_wal_tip(self, cursor: extras.ReplicationCursor, start_lsn: int) -> int | None:
-        """Best estimate of the server's current WAL flush position.
+    def _current_wal_tip(
+        self, cursor: extras.ReplicationCursor, start_lsn: int, max_lsn_seen: int
+    ) -> int:
+        """WAL position up to which every message has been read.
 
-        Prefers ``wal_end`` reported on the replication cursor, falls back to querying
-        ``pg_current_wal_flush_lsn()`` on a regular connection. Returns None if neither
-        yields a position ahead of ``start_lsn``. Only safe to advance to
-        when the read loop has caught up.
+        Uses ``wal_end`` on the replication cursor: the position the server reported
+        with the last message or keepalive read, so every message before it has been
+        read. Never the server's current flush position, which can be past a commit
+        that was not sent yet. Falls back to ``max_lsn_seen`` when ``wal_end`` is
+        missing or not ahead of ``start_lsn``. Only safe when the read loop caught up.
         """
-        with contextlib.suppress(Exception):
-            wal_end = getattr(cursor, "wal_end", None)
-            if wal_end is not None and wal_end > start_lsn:
-                return wal_end
-        return self._query_current_wal_lsn()
-
-    def _query_current_wal_lsn(self) -> int | None:
-        """Query ``pg_current_wal_flush_lsn()`` on a non-replication conn."""
-        return query_current_wal_lsn(
-            self._connection_parameters.render_as_psycopg2_dsn(), self._logger
-        )
+        wal_end = getattr(cursor, "wal_end", None)
+        if isinstance(wal_end, int) and wal_end > start_lsn:
+            return wal_end
+        return max_lsn_seen
