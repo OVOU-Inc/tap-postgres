@@ -48,9 +48,11 @@ class SingleConnectionWALReader:
     - emitting STATE messages on a 30s cadence via ``state_flush_callback``
     - moving every stream's bookmark to the server's WAL position on exit
 
-    Slot position: the reader never confirms a position on the replication connection.
-    Records it emits are only safe once the target has loaded them and Meltano has saved
-    the STATE that follows, which happens after this process is done. So the slot is
+    Slot position: the reader never calls ``send_feedback``, so it never confirms a
+    position past a change it has read. (Before the first data message psycopg2 still
+    reports the keepalive's WAL end, which is safe: nothing read precedes it.) Records it
+    emits are only safe once the target has loaded them and Meltano has saved the STATE
+    that follows, which happens after this process is done. So the slot is
     moved at the *start* of the next run, to the lowest bookmark that run was given
     (i.e. the saved one). A run killed at any point leaves the slot at or below the
     saved state, and the next run reads the same changes again.

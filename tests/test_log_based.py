@@ -1,3 +1,5 @@
+import logging
+
 import sqlalchemy as sa
 from singer_sdk.singerlib import Catalog, StreamMetadata
 from sqlalchemy.dialects.postgresql import ARRAY, BIGINT, TEXT
@@ -134,12 +136,16 @@ def _single_pass_sync(config: dict, catalog: Catalog, state: dict | None) -> Pos
     return runner
 
 
-def test_single_pass_emits_transaction_committed_after_bookmark():
+def test_single_pass_emits_transaction_committed_after_bookmark(caplog):
     """A transaction open across a run boundary is delivered by the next run.
 
     Run 2 ends (idle exit) while the transaction is open, with its bookmark past the
     transaction's insert. The transaction then commits, Postgres sends it whole in run
     3, and its insert must be emitted although its LSN is below run 3's bookmark.
+
+    The reader also emits every change whose transaction has no commit LSN, so the
+    test checks that real wal2json sent one: otherwise it would pass without the
+    commit-LSN filter ever running.
     """
     table_name = "test_straddling_txn"
     engine = sa.create_engine(
@@ -192,8 +198,14 @@ def test_single_pass_emits_transaction_committed_after_bookmark():
     finally:
         open_txn.close()
 
+    caplog.clear()
+    caplog.set_level(logging.INFO)
     run_3 = _single_pass_sync(config, catalog, state)
     lsn_by_id = {m["record"]["id"]: m["record"]["_sdc_lsn"] for m in run_3.record_messages}
     assert 2 in lsn_by_id
     # the insert's LSN is below the bookmark: only the commit LSN decides delivery
     assert lsn_by_id[2] < bookmark
+    messages = [r.getMessage() for r in caplog.records]
+    # the reader's own summary line proves its log records reach caplog
+    assert any(m.startswith("WAL read complete") for m in messages)
+    assert not any("without a transaction commit LSN" in m for m in messages)
