@@ -1,12 +1,14 @@
 import logging
 import time
 
+import pytest
 import sqlalchemy as sa
 from singer_sdk.singerlib import Catalog, StreamMetadata
 from sqlalchemy.dialects.postgresql import ARRAY, BIGINT, TEXT
 
 from tap_postgres.client import PostgresLogBasedStream
 from tap_postgres.tap import TapPostgres
+from tap_postgres.wal_reader import TransactionExceedsHardLimitError
 from tests.test_core import PostgresTestRunner
 
 LOG_BASED_CONFIG = {
@@ -284,3 +286,93 @@ def test_single_pass_transaction_longer_than_one_run_still_completes(monkeypatch
     # the transaction was read past its commit, so the next run does not send it again
     runner = _single_pass_sync(config, catalog, state)
     assert not {m["record"]["id"] for m in runner.record_messages} & big_txn_ids
+
+
+def test_single_pass_transaction_past_the_hard_limit_fails_then_recovers(monkeypatch):
+    """A transaction still open at ``replication_hard_max_run_seconds`` fails the run.
+
+    The failed run must not move the slot or any bookmark past that transaction, so one
+    later run with a raised hard limit reads all of it, plus the changes after it.
+    """
+    table_name = "test_txn_past_hard_limit"
+    engine = sa.create_engine(
+        sa.engine.URL.create(
+            "postgresql",
+            username=LOG_BASED_CONFIG["user"],
+            password=LOG_BASED_CONFIG["password"],
+            host=LOG_BASED_CONFIG["host"],
+            port=LOG_BASED_CONFIG["port"],
+            database=LOG_BASED_CONFIG["database"],
+        ),
+        future=True,
+    )
+    metadata_obj = sa.MetaData()
+    table = sa.Table(
+        table_name,
+        metadata_obj,
+        sa.Column("id", BIGINT, primary_key=True),
+        sa.Column("data", TEXT, nullable=True),
+    )
+    with engine.begin() as conn:
+        table.drop(conn, checkfirst=True)
+        metadata_obj.create_all(conn)
+        conn.execute(table.insert().values(id=0, data="before"))
+
+    config = {
+        **LOG_BASED_CONFIG,
+        "log_based_single_connection": True,
+        "replication_idle_exit_seconds": 2,
+        "replication_max_run_seconds": 1,
+        "replication_hard_max_run_seconds": 2,
+    }
+    catalog = _single_pass_catalog(TapPostgres(config=config), table_name)
+    setup_config = {
+        **config,
+        "replication_max_run_seconds": 60,
+        "replication_hard_max_run_seconds": 60,
+    }
+    state = _single_pass_sync(setup_config, catalog, None).state_messages[-1]["value"]
+
+    big_txn_ids = set(range(1, 201))
+    with engine.begin() as conn:
+        lsn_before_big_txn = conn.execute(sa.text("SELECT pg_current_wal_lsn() - '0/0'")).scalar()
+        conn.execute(table.insert(), [{"id": i, "data": "big"} for i in big_txn_ids])
+    with engine.begin() as conn:
+        conn.execute(table.insert().values(id=1000, data="after the big transaction"))
+
+    # each record takes 20 ms, so the 200-row transaction needs about 4 s: past the 2 s
+    # hard limit
+    original_emit = PostgresLogBasedStream.emit_record
+
+    def slow_emit(self, record, *, context=None):
+        time.sleep(0.02)
+        original_emit(self, record, context=context)
+
+    monkeypatch.setattr(PostgresLogBasedStream, "emit_record", slow_emit)
+
+    failed = PostgresTestRunner(tap_class=TapPostgres, config=config, catalog=catalog, state=state)
+    with pytest.raises(TransactionExceedsHardLimitError, match="exceeded the hard run limit"):
+        failed.sync_all()
+
+    with engine.connect() as conn:
+        confirmed_flush = conn.execute(
+            sa.text(
+                "SELECT confirmed_flush_lsn - '0/0' FROM pg_replication_slots "
+                "WHERE slot_name = :slot"
+            ),
+            {"slot": "tappostgres"},
+        ).scalar()
+    assert confirmed_flush <= lsn_before_big_txn
+
+    # recovery: one run with a raised hard limit, from the state saved before the failure
+    raised = {**config, "replication_hard_max_run_seconds": 60}
+    seen: set[int] = set()
+    for _ in range(2):
+        runner = _single_pass_sync(raised, catalog, state)
+        state = runner.state_messages[-1]["value"]
+        seen |= {m["record"]["id"] for m in runner.record_messages}
+        if 1000 in seen:
+            break
+
+    assert big_txn_ids <= seen
+    assert 1000 in seen

@@ -21,7 +21,10 @@ from singer_sdk.singerlib import CatalogEntry, MetadataMapping, Schema
 from tap_postgres.client import PostgresConnector, PostgresLogBasedStream
 from tap_postgres.connection_parameters import ConnectionParameters
 from tap_postgres.tap import TapPostgres
-from tap_postgres.wal_reader import SingleConnectionWALReader
+from tap_postgres.wal_reader import (
+    SingleConnectionWALReader,
+    TransactionExceedsHardLimitError,
+)
 
 # fake replication primitives
 
@@ -206,13 +209,14 @@ def _wal_payload(schema: str, table: str, action: str = "I", **columns) -> str:
     return json.dumps(body)
 
 
-def _build_reader(streams, *, max_run=60, idle_exit=0, slot="testslot"):
+def _build_reader(streams, *, max_run=60, idle_exit=0, hard_max_run=1800, slot="testslot"):
     """Construct a ``SingleConnectionWALReader`` with sensible defaults."""
     return SingleConnectionWALReader(
         connection_parameters=ConnectionParameters.from_tap_config(DUMMY_CONFIG),
         replication_slot_name=slot,
         max_run_seconds=max_run,
         idle_exit_seconds=idle_exit,
+        hard_max_run_seconds=hard_max_run,
         streams=streams,
         state_flush_callback=MagicMock(),
         logger=logging.getLogger("test_wal_reader"),
@@ -518,6 +522,53 @@ def test_cap_exit_after_a_malformed_message_waits_for_the_next_commit():
 
     assert [r["id"] for r in s.emitted] == [1, 2]
     assert s.get_context_state(None)["replication_key_value"] == 2048
+
+
+def test_hard_limit_inside_a_transaction_fails_the_run_without_moving_past_it():
+    """A transaction still open at the hard limit fails the run before any bookmark moves
+    to the end of the run, and the slot is not moved, so the next run reads it again from
+    its start. The message says what happened, that nothing was lost, and how to recover."""
+    s = StubStream("public", "users", start_lsn=10)
+    reader = _build_reader([s], max_run=1, hard_max_run=3, idle_exit=10_000)
+    msgs = [FakeReplicationMessage(_begin(9000), data_start=900)]
+    msgs += [
+        FakeReplicationMessage(_wal_payload("public", "users", id=i), data_start=900 + 10 * i)
+        for i in range(1, 40)
+    ]
+    msgs.append(FakeReplicationMessage(_commit(), data_start=9048))
+    cursor = FakeReplicationCursor(messages=msgs, wal_end=9048)
+    with (
+        patch_replication(cursor) as p,
+        fake_clock(step=0.5),
+        pytest.raises(TransactionExceedsHardLimitError) as excinfo,
+    ):
+        reader.run()
+
+    message = str(excinfo.value)
+    # (1) the open transaction exceeded the hard limit
+    assert "An open transaction (commit LSN 9000) exceeded the hard run limit" in message
+    assert "replication_hard_max_run_seconds is 3 s" in message
+    # (2) nothing was lost, nothing advanced past it
+    assert "Nothing was lost" in message
+    assert "not the replication slot were advanced past this transaction" in message
+    assert "the next run reads it again from its start" in message
+    # (3) how to recover, and where the runbook is
+    assert "raise replication_hard_max_run_seconds for one run only" in message
+    assert "then set it back" in message
+    assert '"Recovery: a run stopped at the hard limit"' in message
+
+    assert 0 < len(s.emitted) < 39  # read into the transaction, stopped before its commit
+    assert "replication_key_value" not in s.get_context_state(None)  # no end-of-run advance
+    p.advance.assert_called_once()  # only the start-of-run move, to the saved bookmark
+    assert p.advance.call_args.args[2] == 10
+    assert cursor.feedback_lsns == []
+    assert cursor.closed
+
+
+def test_hard_limit_below_max_run_is_rejected():
+    s = StubStream("public", "users", start_lsn=10)
+    with pytest.raises(ValueError, match="replication_hard_max_run_seconds"):
+        _build_reader([s], max_run=600, hard_max_run=300)
 
 
 def test_idle_exit_never_moves_a_bookmark_below_one_set_this_run():

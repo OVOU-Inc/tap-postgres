@@ -290,7 +290,20 @@ class TapPostgres(SQLTap):
                 "The maximum number of seconds to run the replication loop for. "
                 "Only applicable when replication_method is LOG_BASED. With "
                 "log_based_single_connection, a transaction open at that point is "
-                "read to its commit first, so a run can take longer."
+                "read to its commit first, so a run can take longer, up to "
+                "replication_hard_max_run_seconds."
+            ),
+        ),
+        th.Property(
+            "replication_hard_max_run_seconds",
+            th.IntegerType,
+            default=1800,
+            description=(
+                "With log_based_single_connection: if a transaction open at "
+                "replication_max_run_seconds has not reached its commit after this "
+                "many seconds, the run fails without moving any bookmark past it. "
+                "Raise it for one run to read a transaction that large. Must be at "
+                "least replication_max_run_seconds."
             ),
         ),
         th.Property(
@@ -874,6 +887,7 @@ class TapPostgres(SQLTap):
             replication_slot_name=self.config["replication_slot_name"],
             max_run_seconds=self.config["replication_max_run_seconds"],
             idle_exit_seconds=self.config["replication_idle_exit_seconds"],
+            hard_max_run_seconds=self.config["replication_hard_max_run_seconds"],
             streams=streams,
             state_flush_callback=self._write_state_checkpoint,
             logger=self.logger,

@@ -28,6 +28,20 @@ if t.TYPE_CHECKING:
     from tap_postgres.client import PostgresLogBasedStream
     from tap_postgres.connection_parameters import ConnectionParameters
 
+HARD_LIMIT_SETTING = "replication_hard_max_run_seconds"
+HARD_LIMIT_RUNBOOK = (
+    "apps/data-engineering/docs/postgres.md in ovou-platform, "
+    '"Recovery: a run stopped at the hard limit"'
+)
+
+
+class TransactionExceedsHardLimitError(RuntimeError):
+    """A transaction open at ``max_run_seconds`` did not commit within the hard limit.
+
+    The run stops without moving any bookmark past that transaction, so the next run
+    reads it again from its start. It needs one run with a higher hard limit.
+    """
+
 
 class SingleConnectionWALReader:
     """Reads the WAL once and emits records from all LOG_BASED streams inline.
@@ -71,7 +85,11 @@ class SingleConnectionWALReader:
     keeps going to that transaction's ``C`` message before it stops. Otherwise a
     transaction that takes longer than one run to emit would be cut at the same place
     every run and never complete. A run can therefore last longer than
-    ``max_run_seconds`` by the time it takes to finish that one transaction.
+    ``max_run_seconds`` by the time it takes to finish that one transaction, up to
+    ``hard_max_run_seconds``. Past that, the run fails with
+    ``TransactionExceedsHardLimitError`` before it moves any bookmark, so the
+    transaction is not lost: every later run reads it again from its start, and fails
+    the same way until one run gets a higher hard limit.
     """
 
     STATUS_INTERVAL = 10  # seconds between server keep-alives
@@ -85,6 +103,7 @@ class SingleConnectionWALReader:
         replication_slot_name: str,
         max_run_seconds: int,
         idle_exit_seconds: int,
+        hard_max_run_seconds: int = 1800,
         streams: list["PostgresLogBasedStream"],
         state_flush_callback: Callable[[], None],
         logger: logging.Logger,
@@ -94,8 +113,11 @@ class SingleConnectionWALReader:
         Args:
             connection_parameters: Database connection parameters (shared with the tap)
             replication_slot_name: Name of the wal2json replication slot
-            max_run_seconds: Hard upper bound on run duration
+            max_run_seconds: Run length after which the reader stops at the next
+                transaction boundary
             idle_exit_seconds: Exit if no change to a registered table arrives for this long
+            hard_max_run_seconds: Run length after which a transaction still open at
+                ``max_run_seconds`` fails the run instead of being read further
             streams: All selected LOG_BASED streams. Must be non-empty.
             state_flush_callback: Called every ``STATE_FLUSH_INTERVAL`` seconds to emit
                 a Singer STATE message. The callback reads the tap's current state dict
@@ -104,11 +126,17 @@ class SingleConnectionWALReader:
         """
         if not streams:
             raise ValueError("SingleConnectionWALReader requires ≥1 stream")
+        if hard_max_run_seconds < max_run_seconds:
+            raise ValueError(
+                f"{HARD_LIMIT_SETTING} ({hard_max_run_seconds}) must be at least "
+                f"replication_max_run_seconds ({max_run_seconds})"
+            )
 
         self._connection_parameters = connection_parameters
         self._replication_slot_name = replication_slot_name
         self._max_run_seconds = max_run_seconds
         self._idle_exit_seconds = idle_exit_seconds
+        self._hard_max_run_seconds = hard_max_run_seconds
         self._state_flush_callback = state_flush_callback
         self._logger = logger
 
@@ -267,6 +295,8 @@ class SingleConnectionWALReader:
                         self.records_emitted,
                     )
                     return (max_lsn_seen, False)  # timeout exit: backlog may remain unread
+                if now - run_start > self._hard_max_run_seconds:
+                    raise self._hard_limit_error(now - run_start)
                 if not finishing_transaction:
                     self._logger.info(
                         "Reached max run time of %d seconds inside a transaction; "
@@ -301,6 +331,25 @@ class SingleConnectionWALReader:
                     time.monotonic() - run_start,
                 )
                 return (max_lsn_seen, True)  # idle exit: backlog drained
+
+    def _hard_limit_error(self, elapsed: float) -> TransactionExceedsHardLimitError:
+        commit = (
+            f"commit LSN {self._current_commit_lsn}"
+            if self._current_commit_lsn is not None
+            else "commit LSN unknown"
+        )
+        return TransactionExceedsHardLimitError(
+            f"An open transaction ({commit}) exceeded the hard run limit: "
+            f"{HARD_LIMIT_SETTING} is {self._hard_max_run_seconds} s and the run "
+            f"stopped after {elapsed:.0f} s without reaching its commit. "
+            "Nothing was lost: no bookmark and not the replication slot were "
+            "advanced past this transaction, so the next run reads it again from "
+            "its start (rows already sent for it are sent again). Every run will "
+            "stop here the same way until the limit is raised. To recover, raise "
+            f"{HARD_LIMIT_SETTING} for one run only (for example to 14400), let "
+            "that run read the transaction to its commit, then set it back. "
+            f"Runbook: {HARD_LIMIT_RUNBOOK}."
+        )
 
     def _dispatch(
         self, cursor: extras.ReplicationCursor, message: extras.ReplicationMessage
