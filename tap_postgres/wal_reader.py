@@ -342,13 +342,16 @@ class SingleConnectionWALReader:
             f"An open transaction ({commit}) exceeded the hard run limit: "
             f"{HARD_LIMIT_SETTING} is {self._hard_max_run_seconds} s and the run "
             f"stopped after {elapsed:.0f} s without reaching its commit. "
-            "Nothing was lost: no bookmark and not the replication slot were "
-            "advanced past this transaction, so the next run reads it again from "
-            "its start (rows already sent for it are sent again). Every run will "
-            "stop here the same way until the limit is raised. To recover, raise "
-            f"{HARD_LIMIT_SETTING} for one run only (for example to 14400), let "
-            "that run read the transaction to its commit, then set it back. "
-            f"Runbook: {HARD_LIMIT_RUNBOOK}."
+            "Nothing was lost: neither the bookmarks nor the replication slot moved "
+            "past this transaction, so the next run reads it again from its start "
+            "(rows already sent for it are sent again). Every run will stop here "
+            "the same way until the limit is raised. To recover, raise "
+            f"{HARD_LIMIT_SETTING} for one run only and leave the configured value "
+            "as it is: with Meltano, set the environment variable "
+            "<PLUGIN_NAME>_REPLICATION_HARD_MAX_RUN_SECONDS on that one command "
+            "(for example WEB_APP_LOG_REPLICATION_HARD_MAX_RUN_SECONDS=14400 "
+            "meltano run <job>), and let that run read the transaction to its "
+            f"commit. Runbook: {HARD_LIMIT_RUNBOOK}."
         )
 
     def _dispatch(

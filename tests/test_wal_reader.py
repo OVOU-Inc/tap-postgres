@@ -550,11 +550,12 @@ def test_hard_limit_inside_a_transaction_fails_the_run_without_moving_past_it():
     assert "replication_hard_max_run_seconds is 3 s" in message
     # (2) nothing was lost, nothing advanced past it
     assert "Nothing was lost" in message
-    assert "not the replication slot were advanced past this transaction" in message
+    assert "neither the bookmarks nor the replication slot moved past this" in message
     assert "the next run reads it again from its start" in message
-    # (3) how to recover, and where the runbook is
+    # (3) how to recover for one run only, and where the runbook is
     assert "raise replication_hard_max_run_seconds for one run only" in message
-    assert "then set it back" in message
+    assert "leave the configured value as it is" in message
+    assert "WEB_APP_LOG_REPLICATION_HARD_MAX_RUN_SECONDS=14400 meltano run <job>" in message
     assert '"Recovery: a run stopped at the hard limit"' in message
 
     assert 0 < len(s.emitted) < 39  # read into the transaction, stopped before its commit
