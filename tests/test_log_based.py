@@ -1,9 +1,11 @@
 import logging
+import time
 
 import sqlalchemy as sa
 from singer_sdk.singerlib import Catalog, StreamMetadata
 from sqlalchemy.dialects.postgresql import ARRAY, BIGINT, TEXT
 
+from tap_postgres.client import PostgresLogBasedStream
 from tap_postgres.tap import TapPostgres
 from tests.test_core import PostgresTestRunner
 
@@ -209,3 +211,76 @@ def test_single_pass_emits_transaction_committed_after_bookmark(caplog):
     # the reader's own summary line proves its log records reach caplog
     assert any(m.startswith("WAL read complete") for m in messages)
     assert not any("without a transaction commit LSN" in m for m in messages)
+
+
+def test_single_pass_transaction_longer_than_one_run_still_completes(monkeypatch):
+    """A transaction that takes longer than one run to emit must still complete.
+
+    Each run stops at ``replication_max_run_seconds``. When that cut lands inside a
+    transaction, the next run gets the whole transaction again (its commit is past the
+    bookmark), so a run that stops at the cap again at the same row would never reach
+    the commit, and no later change would ever be read.
+    """
+    table_name = "test_txn_longer_than_run"
+    engine = sa.create_engine(
+        sa.engine.URL.create(
+            "postgresql",
+            username=LOG_BASED_CONFIG["user"],
+            password=LOG_BASED_CONFIG["password"],
+            host=LOG_BASED_CONFIG["host"],
+            port=LOG_BASED_CONFIG["port"],
+            database=LOG_BASED_CONFIG["database"],
+        ),
+        future=True,
+    )
+    metadata_obj = sa.MetaData()
+    table = sa.Table(
+        table_name,
+        metadata_obj,
+        sa.Column("id", BIGINT, primary_key=True),
+        sa.Column("data", TEXT, nullable=True),
+    )
+    with engine.begin() as conn:
+        table.drop(conn, checkfirst=True)
+        metadata_obj.create_all(conn)
+        conn.execute(table.insert().values(id=0, data="before"))
+
+    config = {
+        **LOG_BASED_CONFIG,
+        "log_based_single_connection": True,
+        "replication_idle_exit_seconds": 2,
+        "replication_max_run_seconds": 1,
+    }
+    catalog = _single_pass_catalog(TapPostgres(config=config), table_name)
+    # the first run reads whatever the shared slot still holds, so give it room
+    setup_config = {**config, "replication_max_run_seconds": 60}
+    state = _single_pass_sync(setup_config, catalog, None).state_messages[-1]["value"]
+
+    big_txn_ids = set(range(1, 201))
+    with engine.begin() as conn:
+        conn.execute(table.insert(), [{"id": i, "data": "big"} for i in big_txn_ids])
+    with engine.begin() as conn:
+        conn.execute(table.insert().values(id=1000, data="after the big transaction"))
+
+    # each record takes 20 ms, so the 200-row transaction needs about 4 s: four runs
+    original_emit = PostgresLogBasedStream.emit_record
+
+    def slow_emit(self, record, *, context=None):
+        time.sleep(0.02)
+        original_emit(self, record, context=context)
+
+    monkeypatch.setattr(PostgresLogBasedStream, "emit_record", slow_emit)
+
+    seen: set[int] = set()
+    for _ in range(4):
+        runner = _single_pass_sync(config, catalog, state)
+        state = runner.state_messages[-1]["value"]
+        seen |= {m["record"]["id"] for m in runner.record_messages}
+        if 1000 in seen:
+            break
+
+    assert big_txn_ids <= seen
+    assert 1000 in seen
+    # the transaction was read past its commit, so the next run does not send it again
+    runner = _single_pass_sync(config, catalog, state)
+    assert not {m["record"]["id"] for m in runner.record_messages} & big_txn_ids

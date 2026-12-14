@@ -288,7 +288,9 @@ class TapPostgres(SQLTap):
             default=600,
             description=(
                 "The maximum number of seconds to run the replication loop for. "
-                "Only applicable when replication_method is LOG_BASED."
+                "Only applicable when replication_method is LOG_BASED. With "
+                "log_based_single_connection, a transaction open at that point is "
+                "read to its commit first, so a run can take longer."
             ),
         ),
         th.Property(

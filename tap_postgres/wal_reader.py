@@ -40,8 +40,9 @@ class SingleConnectionWALReader:
     - starting replication with ``start_lsn = min(bookmark for all streams)``
       and ``add-tables`` listing every registered table
     - reading wal2json messages in a loop, bounded by ``replication_max_run_seconds``
-      and exiting early after ``replication_idle_exit_seconds`` without a change to a
-      registered table
+      (a transaction open at that point is read to its end first, see "Run limit"
+      below) and exiting early after ``replication_idle_exit_seconds`` without a change
+      to a registered table
     - parsing each message, dispatching to the correct stream via ``normalize_fqn()``,
       and calling ``stream.emit_record(row)`` for records that pass the per-stream
       commit-LSN filter
@@ -64,6 +65,13 @@ class SingleConnectionWALReader:
     or after the bookmark was not, even if some of its changes are below it (a
     transaction that was still open when the bookmark was taken). The commit LSN comes
     from the wal2json ``B`` message (``include-transaction`` + ``include-lsn``).
+
+    Run limit: the filter above re-sends a transaction whole until a run reads past its
+    commit. So when ``max_run_seconds`` is reached inside a transaction, the reader
+    keeps going to that transaction's ``C`` message before it stops. Otherwise a
+    transaction that takes longer than one run to emit would be cut at the same place
+    every run and never complete. A run can therefore last longer than
+    ``max_run_seconds`` by the time it takes to finish that one transaction.
     """
 
     STATUS_INTERVAL = 10  # seconds between server keep-alives
@@ -129,6 +137,8 @@ class SingleConnectionWALReader:
         # None outside a transaction or when the "B" message was not seen
         self._current_commit_lsn: int | None = None
         self._warned_missing_commit_lsn = False
+        # True between a "B" and its "C": a run never stops there on max_run_seconds
+        self._in_transaction = False
 
         self.records_emitted = 0
         self.records_filtered_by_lsn = 0
@@ -243,17 +253,27 @@ class SingleConnectionWALReader:
         last_data_message = run_start
         last_state_flush = run_start
         max_lsn_seen = 0
+        finishing_transaction = False
 
         while True:
             now = time.monotonic()
-            # total time budget check
+            # total time budget check; a transaction already started is read to its
+            # end first, or the next run would re-send it whole and stop in it again
             if now - run_start > self._max_run_seconds:
-                self._logger.info(
-                    "Reached max run time of %d seconds (%d records emitted)",
-                    self._max_run_seconds,
-                    self.records_emitted,
-                )
-                return (max_lsn_seen, False)  # timeout exit: backlog may remain unread
+                if not self._in_transaction:
+                    self._logger.info(
+                        "Reached max run time of %d seconds (%d records emitted)",
+                        self._max_run_seconds,
+                        self.records_emitted,
+                    )
+                    return (max_lsn_seen, False)  # timeout exit: backlog may remain unread
+                if not finishing_transaction:
+                    self._logger.info(
+                        "Reached max run time of %d seconds inside a transaction; "
+                        "reading it to its commit before stopping",
+                        self._max_run_seconds,
+                    )
+                    finishing_transaction = True
 
             # periodic STATE emission
             if now - last_state_flush >= self.STATE_FLUSH_INTERVAL:
@@ -301,12 +321,15 @@ class SingleConnectionWALReader:
             )
             self.records_malformed += 1
             # this could have been a "B" or "C": never check later changes against
-            # the commit LSN of an earlier transaction
+            # the commit LSN of an earlier transaction, and treat the run as inside a
+            # transaction until the next "C", so a max-run exit cannot cut one
             self._current_commit_lsn = None
+            self._in_transaction = True
             return True
 
         action = payload.get("action")
         if action in ("B", "C"):
+            self._in_transaction = action == "B"
             commit_lsn = payload.get("lsn") if action == "B" else None
             self._current_commit_lsn = (
                 lsn_str_to_int(commit_lsn) if isinstance(commit_lsn, str) else None

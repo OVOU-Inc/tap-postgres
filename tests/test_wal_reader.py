@@ -472,6 +472,30 @@ def test_no_send_feedback_on_cap_exit():
     assert s.get_context_state(None)["replication_key_value"] == 100
 
 
+def test_cap_exit_inside_a_transaction_reads_it_to_its_commit():
+    """A max-run exit never cuts a transaction: the next run would get it whole again and
+    stop at the same place, so a transaction longer than one run would never finish."""
+    s = StubStream("public", "users", start_lsn=10)
+    reader = _build_reader([s], max_run=1, idle_exit=10_000)
+    msgs = [
+        FakeReplicationMessage(_begin(2000), data_start=900),
+        FakeReplicationMessage(_wal_payload("public", "users", id=1), data_start=910),
+        FakeReplicationMessage(_wal_payload("public", "users", id=2), data_start=920),
+        FakeReplicationMessage(_wal_payload("public", "users", id=3), data_start=930),
+        FakeReplicationMessage(_commit(), data_start=2048),
+        FakeReplicationMessage(_begin(3000), data_start=2048),
+        FakeReplicationMessage(_wal_payload("public", "users", id=4), data_start=2100),
+        FakeReplicationMessage(_commit(), data_start=3048),
+    ]
+    cursor = FakeReplicationCursor(messages=msgs, wal_end=3048)
+    with patch_replication(cursor), fake_clock(step=0.5):
+        reader.run()
+
+    assert [r["id"] for r in s.emitted] == [1, 2, 3]
+    # past the first transaction's commit, so the next run filters it out
+    assert s.get_context_state(None)["replication_key_value"] == 2048
+
+
 def test_idle_exit_never_moves_a_bookmark_below_one_set_this_run():
     """The server position at an idle exit can be below a change already emitted (it is
     the LSN of the last message read): such a stream keeps its higher bookmark."""
