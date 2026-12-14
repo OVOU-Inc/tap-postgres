@@ -568,8 +568,11 @@ def test_hard_limit_inside_a_transaction_fails_the_run_without_moving_past_it():
 
 def test_hard_limit_below_max_run_is_rejected():
     s = StubStream("public", "users", start_lsn=10)
-    with pytest.raises(ValueError, match="replication_hard_max_run_seconds"):
+    with pytest.raises(ValueError, match="replication_hard_max_run_seconds") as excinfo:
         _build_reader([s], max_run=600, hard_max_run=300)
+    message = str(excinfo.value)
+    assert "raise replication_hard_max_run_seconds too" in message
+    assert "<PLUGIN_NAME>_REPLICATION_HARD_MAX_RUN_SECONDS" in message
 
 
 def test_idle_exit_never_moves_a_bookmark_below_one_set_this_run():

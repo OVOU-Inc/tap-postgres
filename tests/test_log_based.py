@@ -1,3 +1,4 @@
+import copy
 import logging
 import time
 
@@ -8,7 +9,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, BIGINT, TEXT
 
 from tap_postgres.client import PostgresLogBasedStream
 from tap_postgres.tap import TapPostgres
-from tap_postgres.wal_reader import TransactionExceedsHardLimitError
+from tap_postgres.wal_reader import SingleConnectionWALReader, TransactionExceedsHardLimitError
 from tests.test_core import PostgresTestRunner
 
 LOG_BASED_CONFIG = {
@@ -350,9 +351,27 @@ def test_single_pass_transaction_past_the_hard_limit_fails_then_recovers(monkeyp
 
     monkeypatch.setattr(PostgresLogBasedStream, "emit_record", slow_emit)
 
+    # Meltano keeps the last STATE a failed run sent, so flush STATE often during the
+    # failing run and retry from the last one it sent, not from the state saved before it
+    monkeypatch.setattr(SingleConnectionWALReader, "STATE_FLUSH_INTERVAL", 0.2)
+    sent_states: list[dict] = []
+    original_checkpoint = TapPostgres._write_state_checkpoint
+
+    def recording_checkpoint(self):
+        sent_states.append(copy.deepcopy(self.state))
+        original_checkpoint(self)
+
+    monkeypatch.setattr(TapPostgres, "_write_state_checkpoint", recording_checkpoint)
+
     failed = PostgresTestRunner(tap_class=TapPostgres, config=config, catalog=catalog, state=state)
     with pytest.raises(TransactionExceedsHardLimitError, match="exceeded the hard run limit"):
         failed.sync_all()
+    # the last STATE sent holds a bookmark inside the transaction, past the saved one
+    before, last_sent = (
+        s["bookmarks"][f"public-{table_name}"]["replication_key_value"]
+        for s in (state, sent_states[-1])
+    )
+    assert last_sent > before
 
     with engine.connect() as conn:
         confirmed_flush = conn.execute(
@@ -364,7 +383,8 @@ def test_single_pass_transaction_past_the_hard_limit_fails_then_recovers(monkeyp
         ).scalar()
     assert confirmed_flush <= lsn_before_big_txn
 
-    # recovery: one run with a raised hard limit, from the state saved before the failure
+    # recovery: one run with a raised hard limit, from the last STATE the failed run sent
+    state = sent_states[-1]
     raised = {**config, "replication_hard_max_run_seconds": 60}
     seen: set[int] = set()
     for _ in range(2):

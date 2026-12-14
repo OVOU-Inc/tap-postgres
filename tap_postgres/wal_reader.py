@@ -129,7 +129,10 @@ class SingleConnectionWALReader:
         if hard_max_run_seconds < max_run_seconds:
             raise ValueError(
                 f"{HARD_LIMIT_SETTING} ({hard_max_run_seconds}) must be at least "
-                f"replication_max_run_seconds ({max_run_seconds})"
+                f"replication_max_run_seconds ({max_run_seconds}). When you raise "
+                f"replication_max_run_seconds, raise {HARD_LIMIT_SETTING} too (with "
+                "Meltano, <PLUGIN_NAME>_REPLICATION_HARD_MAX_RUN_SECONDS on the same "
+                "command); its default is 1800."
             )
 
         self._connection_parameters = connection_parameters
