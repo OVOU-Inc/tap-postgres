@@ -163,7 +163,18 @@ def advance_slot(dsn: str, slot_name: str, target_lsn: int, logger: logging.Logg
                     )
                     return False
                 confirmed = lsn_str_to_int(row[0]) if row[0] else 0
-                if target_lsn <= confirmed:
+                if target_lsn < confirmed:
+                    # something else confirmed past the saved state (e.g. an older tap
+                    # version); changes between the two cannot be read again
+                    logger.warning(
+                        "Replication slot %s is already at %s, ahead of the saved "
+                        "bookmark %s: changes between them are not re-read",
+                        slot_name,
+                        row[0],
+                        target,
+                    )
+                    return False
+                if target_lsn == confirmed:
                     return False
                 cur.execute(
                     "SELECT pg_replication_slot_advance(%s, %s::pg_lsn)", (slot_name, target)

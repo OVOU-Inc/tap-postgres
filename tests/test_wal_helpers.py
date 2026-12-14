@@ -121,6 +121,21 @@ def test_advance_slot_never_moves_backward(caplog, target):
     assert not any("pg_replication_slot_advance" in sql for sql, _ in cursor.executed)
 
 
+def test_advance_slot_warns_when_slot_is_ahead_of_the_bookmark(caplog):
+    """An older tap may have confirmed past the saved state: say so, do not move."""
+    cursor = _FakeCursor(confirmed="0/100")
+    moved, _ = _advance(cursor, 0x50, caplog)
+    assert moved is False
+    assert "already at 0/100, ahead of the saved bookmark 0/50" in caplog.text
+
+
+def test_advance_slot_at_the_bookmark_is_silent(caplog):
+    cursor = _FakeCursor(confirmed="0/100")
+    moved, _ = _advance(cursor, 0x100, caplog)
+    assert moved is False
+    assert "ahead of the saved bookmark" not in caplog.text
+
+
 def test_advance_slot_failure_logs_warning_and_returns_false(caplog):
     cursor = _FakeCursor(confirmed="0/100", fail_on="pg_replication_slot_advance")
     moved, conn = _advance(cursor, 0x1_0000_0200, caplog)

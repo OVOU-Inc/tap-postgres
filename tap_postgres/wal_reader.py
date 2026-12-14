@@ -46,7 +46,7 @@ class TransactionExceedsHardLimitError(RuntimeError):
 class SingleConnectionWALReader:
     """Reads the WAL once and emits records from all LOG_BASED streams inline.
 
-    Initialize one instance, and call ``run()`, once per tap run. Responsible for:
+    Initialize one instance, and call ``run()`` once per tap run. Responsible for:
 
     - moving the replication slot forward to the lowest saved bookmark, once, before
       reading (on a regular connection, see "Slot position" below)
@@ -61,7 +61,9 @@ class SingleConnectionWALReader:
       and calling ``stream.emit_record(row)`` for records that pass the per-stream
       commit-LSN filter
     - emitting STATE messages on a 30s cadence via ``state_flush_callback``
-    - moving every stream's bookmark to the server's WAL position on exit
+    - moving every stream's bookmark forward on exit: to the server's WAL position
+      after an idle exit, to the last read commit after a max-run exit, and not at all
+      when the hard limit fails the run
 
     Slot position: the reader never calls ``send_feedback``, so it never confirms a
     position past a change it has read. (Before the first data message psycopg2 still
@@ -69,7 +71,8 @@ class SingleConnectionWALReader:
     emits are only safe once the target has loaded them and Meltano has saved the STATE
     that follows, which happens after this process is done. So the slot is
     moved at the *start* of the next run, to the lowest bookmark that run was given
-    (i.e. the saved one). A run killed at any point leaves the slot at or below the
+    (the saved one; for a stream bootstrapped in that run, its snapshot LSN, which a
+    crash simply re-bootstraps). A run killed at any point leaves the slot at or below the
     saved state, and the next run reads the same changes again.
 
     Per-stream filtering: when ``min(start_lsn)`` is used to open the connection,
