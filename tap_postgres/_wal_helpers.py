@@ -164,11 +164,16 @@ def advance_slot(dsn: str, slot_name: str, target_lsn: int, logger: logging.Logg
                     return False
                 confirmed = lsn_str_to_int(row[0]) if row[0] else 0
                 if target_lsn < confirmed:
-                    # something else confirmed past the saved state (e.g. an older tap
-                    # version); changes between the two cannot be read again
+                    # The slot can only be past the saved state when something confirmed
+                    # it there. After a killed or failed run that is psycopg2's keepalive
+                    # position before the first data message, so no selected change sits in
+                    # between. At the first run after an older tap version, that tap had
+                    # already confirmed past its saved state and skipped those changes.
                     logger.warning(
-                        "Replication slot %s is already at %s, ahead of the saved "
-                        "bookmark %s: changes between them are not re-read",
+                        "Replication slot %s is at %s, past the saved bookmark %s; reading "
+                        "starts at the slot. Expected after a killed or failed run. At the "
+                        "first run after an older tap version, that tap already skipped "
+                        "the changes in between.",
                         slot_name,
                         row[0],
                         target,
