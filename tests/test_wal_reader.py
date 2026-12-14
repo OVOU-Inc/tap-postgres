@@ -472,6 +472,19 @@ def test_no_send_feedback_on_cap_exit():
     assert s.get_context_state(None)["replication_key_value"] == 100
 
 
+def test_idle_exit_never_moves_a_bookmark_below_one_set_this_run():
+    """The server position at an idle exit can be below a change already emitted (it is
+    the LSN of the last message read): such a stream keeps its higher bookmark."""
+    s = StubStream("public", "users", start_lsn=10)
+    s.get_context_state(None)["replication_key_value"] = 500
+    reader = _build_reader([s], idle_exit=0)
+    cursor = FakeReplicationCursor(messages=[], wal_end=300)
+    with patch_replication(cursor):
+        reader.run()
+
+    assert s.get_context_state(None)["replication_key_value"] == 500
+
+
 def test_slot_advanced_once_at_start_to_min_saved_bookmark():
     """Before START_REPLICATION, the slot moves to the lowest bookmark this run was given."""
     s_a = StubStream("public", "a", start_lsn=500)

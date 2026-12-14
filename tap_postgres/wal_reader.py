@@ -376,12 +376,18 @@ class SingleConnectionWALReader:
         )
 
         # update every stream's bookmark to the advanced LSN
-        # for streams whose per-stream start_lsn was already above this value, skip --
-        # don't move bookmarks backward!
+        # for streams whose bookmark (from the start, or moved by records emitted this
+        # run) is already at or above this value, skip -- don't move bookmarks backward!
         for stream, stream_start_lsn in self._streams_by_fqn.values():
-            if flush_lsn <= stream_start_lsn:
-                continue
             state = stream.get_context_state(context=None)
+            live_bookmark = state.get("replication_key_value")
+            current = (
+                max(stream_start_lsn, live_bookmark)
+                if isinstance(live_bookmark, int)
+                else stream_start_lsn
+            )
+            if flush_lsn <= current:
+                continue
             state["replication_key"] = stream.replication_key
             state["replication_key_value"] = flush_lsn
 
